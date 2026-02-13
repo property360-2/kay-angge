@@ -226,14 +226,19 @@ def create_reservation_admin(request):
         
         # Get or create guest
         guest, _ = Guest.objects.get_or_create(
-            name=guest_name,
-            defaults={'email': guest_email, 'phone': guest_phone, 'type': 'individual'}
+            email=guest_email,
+            defaults={'first_name': guest_name, 'last_name': '', 'phone': guest_phone, 'guest_type': 'individual'}
         )
         
         # Get room
         room = get_object_or_404(Room, id=room_id)
-        resort = room.resort
+        resort = Resort.objects.first() # Optimization: Get the main resort
         
+        # Calculate price and nights
+        nights = (check_out - check_in).days
+        price_per_night = room.room_type.base_price if room.room_type else Decimal('5000.00')
+        total_price = nights * price_per_night
+
         # Create reservation
         reservation = Reservation.objects.create(
             resort=resort,
@@ -241,8 +246,12 @@ def create_reservation_admin(request):
             guest=guest,
             check_in_date=check_in,
             check_out_date=check_out,
-            num_guests=num_guests,
+            number_of_guests=num_guests,
             status=status,
+            total_nights=nights,
+            price_per_night=price_per_night,
+            total_price=total_price,
+            final_price=total_price,
         )
         
         return redirect('reservation_detail', reservation_id=reservation.id)
@@ -328,26 +337,48 @@ def book_reservation(request):
                             {'error': 'Check-out date must be after check-in date'})
             
             # Get or create guest
-            guest, _ = Guest.objects.get_or_create(
+            # Atomic principle: Split name into first and last name if possible
+            first_name = 'Guest'
+            last_name = ''
+            if guest_name:
+                parts = guest_name.split()
+                first_name = parts[0]
+                if len(parts) > 1:
+                    last_name = ' '.join(parts[1:])
+
+            guest, created = Guest.objects.get_or_create(
                 email=guest_email,
                 defaults={
-                    'first_name': guest_name.split()[0] if guest_name else 'Guest',
-                    'last_name': ' '.join(guest_name.split()[1:]) if len(guest_name.split()) > 1 else '',
+                    'first_name': first_name,
+                    'last_name': last_name,
                     'phone': guest_phone
                 }
             )
             
-            # Get first resort and first room
-            resort = Resort.objects.first()
-            room = Room.objects.first()
+            # If guest exists but names are different, we might want to update them
+            # but for this simple implementation we just use the existing guest.
             
-            if not resort or not room:
+            # Get first resort and first room
+            # Optimization: Try to find a resort and an available room
+            resort = Resort.objects.first()
+            
+            if not resort:
                 return render(request, 'booking_confirmation.html', 
-                            {'error': 'System configuration incomplete. Please contact support.'})
+                            {'error': 'Resort configuration missing. Please run "python manage.py load_sample_data" to initialize the system.'})
+            
+            # Try to find an available room for these dates
+            # Simple implementation: just pick the first room that is 'available'
+            room = Room.objects.filter(status='available').first()
+            
+            if not room:
+                return render(request, 'booking_confirmation.html', 
+                            {'error': 'No rooms are currently available. Please contact support.'})
             
             # Calculate nights
             nights = (check_out - check_in).days
-            base_price = 5000  # Simple base price per night
+            
+            # Use room type base price if available, otherwise fallback
+            base_price = room.room_type.base_price if room.room_type else Decimal('5000.00')
             
             # Create reservation
             reservation = Reservation.objects.create(
@@ -365,10 +396,15 @@ def book_reservation(request):
                 status='pending',
             )
             
+            # Update room status to reserved (simple logic)
+            room.status = 'reserved'
+            room.save()
+            
             # Create payment transaction
             PaymentTransaction.objects.create(
                 reservation=reservation,
                 amount=reservation.final_price,
+                payment_method='bank_transfer', # Defaulting to bank transfer for public booking
                 status='pending',
                 transaction_id=f"TXN-{uuid.uuid4().hex[:12].upper()}",
             )
